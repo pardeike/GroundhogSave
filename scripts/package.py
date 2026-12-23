@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-"""Build a local package without rewriting the frozen root payload."""
+"""Package the mod and install the package without rewriting frozen files.
+
+scripts/rimworld_deploy_guard.py validates the Mods path, holds the deploy lock and
+refuses a running game. This script owns the payload.
+"""
 
 import hashlib
-import contextlib
-import csv
 import os
 from pathlib import Path
-import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import urllib.request
 import xml.etree.ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile
+
+from rimworld_deploy_guard import DeployError, ensure_stopped, validate_mod_directory
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -42,7 +44,7 @@ def files_under(folder):
     }
 
 
-def verify_legacy():
+def verify():
     actual = files_under("Assemblies") | files_under("Languages")
     require(set(actual) == set(FROZEN_ROOT), "The frozen root payload has missing or additional files.")
     for name, expected in FROZEN_ROOT.items():
@@ -64,7 +66,7 @@ def published_payload():
 
 
 def package():
-    verify_legacy()
+    verify()
     published = published_payload()
     current = files_under("1.7")
     dlls = {name for name in current if name.endswith(".dll")}
@@ -111,7 +113,7 @@ def package():
         actual = {name: archive.read(name) for name in archive.namelist()}
     require(actual == payload, "ZIP contents differ from the staged payload.")
     require(all(actual[name] == data for name, data in published.items()), "Packaged 1.6 payload changed.")
-    verify_legacy()
+    verify()
     return payload, published, output
 
 
@@ -125,30 +127,12 @@ def read_tree(root):
 
 
 def deploy_root(value):
-    logical = Path(os.path.abspath(os.path.expanduser(value)))
-    require(logical.is_dir(), f"Mods directory does not exist: {logical}")
-    physical = logical.resolve(strict=True)
-    require(logical.name.casefold() == physical.name.casefold() == "mods",
-            "RIMWORLD_MOD_DIR must logically and physically name an existing Mods directory.")
-    destination = physical / "GroundhogSave"
-    require(not destination.is_symlink(), f"Refusing symlinked mod destination: {destination}")
-    require(not destination.exists() or destination.is_dir(), f"Not a mod directory: {destination}")
-    require(destination != ROOT and destination not in ROOT.parents, "Deployment would overwrite the source checkout.")
-    require(not (physical / "GroundhogSave.zip").is_symlink(), "Refusing symlinked ZIP destination.")
-    return physical, destination
-
-
-def ensure_stopped():
-    command = ["tasklist", "/FO", "CSV", "/NH"] if os.name == "nt" else ["ps", "-A", "-o", "pid=,comm="]
-    result = subprocess.run(command, capture_output=True, text=True)
-    require(result.returncode == 0, "Cannot determine whether RimWorld is running. Deployment refused.")
-    if os.name == "nt":
-        names = [row[0] for row in csv.reader(result.stdout.splitlines()) if row]
-    else:
-        names = [line.strip().split(None, 1)[1] for line in result.stdout.splitlines() if len(line.strip().split(None, 1)) == 2]
-    pattern = r"RimWorld(?:Win64|Linux)?(?:\.exe)?|RimWorld by Ludeon Studios"
-    require(not any(re.fullmatch(pattern, Path(name).name, re.IGNORECASE) for name in names),
-            "RimWorld is running. Deployment refused. This workflow never stops the game.")
+    paths = validate_mod_directory(Path(value), "GroundhogSave", "GroundhogSave")
+    destination = paths.main_destination
+    physical = paths.physical_mods / "GroundhogSave"
+    require(physical != ROOT and physical not in ROOT.parents, "Deployment would overwrite the source checkout.")
+    require(not (paths.logical_mods / "GroundhogSave.zip").is_symlink(), "Refusing symlinked ZIP destination.")
+    return paths, destination
 
 
 def verify_installed_legacy(destination, published):
@@ -163,28 +147,8 @@ def verify_installed_legacy(destination, published):
     require(set(legacy) == set(published), "Installed frozen 1.6 payload has additional files. No files were changed.")
 
 
-@contextlib.contextmanager
-def deployment_lock(mods):
-    path = mods / ".GroundhogSave.deploy.lock"
-    require(not path.is_symlink(), f"Refusing symlinked deployment lock: {path}")
-    with path.open("a+b") as handle:
-        if os.name == "nt":
-            import msvcrt
-            if handle.tell() == 0:
-                handle.write(b"\0")
-                handle.flush()
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        # Closing the handle releases the lock, including after cancellation.
-        yield
-
-
 def check_deploy(value):
-    mods, destination = deploy_root(value)
-    ensure_stopped()
+    _, destination = deploy_root(value)
     verify_installed_legacy(destination, published_payload())
 
 
@@ -201,42 +165,41 @@ def atomic_write(path, data):
 
 
 def deploy(value):
-    mods, destination = deploy_root(value)
-    with deployment_lock(mods):
-        ensure_stopped()
-        verify_installed_legacy(destination, published_payload())
-        payload, published, archive = package()
-        installed = read_tree(destination) if destination.exists() else {}
-        unexpected = set(installed) - set(payload)
-        require(not unexpected, f"Installed payload has unexpected files: {', '.join(sorted(unexpected))}. No files were changed.")
-        ensure_stopped()
-        if not destination.exists():
-            # Install the complete initial payload in one directory rename.
-            with tempfile.TemporaryDirectory(prefix=".GroundhogSave-", dir=mods) as temporary:
-                stage = Path(temporary) / "GroundhogSave"
-                for name, data in payload.items():
-                    path = stage / name
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_bytes(data)
-                stage.rename(destination)
-        else:
+    paths, destination = deploy_root(value)
+    mods = paths.logical_mods
+    verify_installed_legacy(destination, published_payload())
+    payload, published, archive = package()
+    installed = read_tree(destination) if destination.exists() else {}
+    unexpected = set(installed) - set(payload)
+    require(not unexpected, f"Installed payload has unexpected files: {', '.join(sorted(unexpected))}. No files were changed.")
+    ensure_stopped()
+    if not destination.exists():
+        # Install the complete initial payload in one directory rename.
+        with tempfile.TemporaryDirectory(prefix=".GroundhogSave-", dir=mods) as temporary:
+            stage = Path(temporary) / "GroundhogSave"
             for name, data in payload.items():
-                if name not in published and installed.get(name) != data:
-                    atomic_write(destination / name, data)
-        require(read_tree(destination) == payload, "Installed files differ from the verified package.")
-        verify_installed_legacy(destination, published)
-        atomic_write(mods / "GroundhogSave.zip", archive.read_bytes())
-        with ZipFile(mods / "GroundhogSave.zip") as deployed_zip:
-            require({name: deployed_zip.read(name) for name in deployed_zip.namelist()} == read_tree(destination),
-                    "Deployment ZIP differs from installed files.")
-        verify_legacy()
+                path = stage / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            stage.rename(destination)
+    else:
+        for name, data in payload.items():
+            if name not in published and installed.get(name) != data:
+                atomic_write(destination / name, data)
+    require(read_tree(destination) == payload, "Installed files differ from the verified package.")
+    verify_installed_legacy(destination, published)
+    atomic_write(mods / "GroundhogSave.zip", archive.read_bytes())
+    with ZipFile(mods / "GroundhogSave.zip") as deployed_zip:
+        require({name: deployed_zip.read(name) for name in deployed_zip.namelist()} == read_tree(destination),
+                "Deployment ZIP differs from installed files.")
+    verify()
 
 
 if __name__ == "__main__":
     try:
         action = sys.argv[1:]
-        if action == ["verify-legacy"]:
-            verify_legacy()
+        if action == ["verify"]:
+            verify()
         elif action == ["package"]:
             package()
         elif len(action) == 2 and action[0] == "check-deploy":
@@ -244,7 +207,7 @@ if __name__ == "__main__":
         elif len(action) == 2 and action[0] == "deploy":
             deploy(action[1])
         else:
-            raise ValueError("Usage: package.py verify-legacy|package|check-deploy MODS|deploy MODS")
-    except (OSError, ValueError) as error:
+            raise ValueError("Usage: package.py verify|package|check-deploy MODS|deploy MODS")
+    except (OSError, ValueError, DeployError) as error:
         print(f"error: GroundhogSave: {error}", file=sys.stderr)
         sys.exit(1)

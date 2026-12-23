@@ -62,7 +62,9 @@
 		<Error Condition="'$(CurrentOutputDirectory)' != '$(ExpectedOutputDirectory)'" Text="Build output must stay in 1.7/Assemblies. The root payload is frozen." />
 		<Error Condition="'$(CurrentTargetDirectory)' != '$(ExpectedOutputDirectory)'" Text="The target directory must stay in 1.7/Assemblies. Do not override OutDir." />
 		<Error Condition="'$(PlatformTarget)' != 'AnyCPU'" Text="The RimWorld 1.7 build must target AnyCPU." />
-		<Exec Command="&quot;$(PythonCommand)&quot; &quot;$(MSBuildProjectDirectory)/../scripts/package.py&quot; verify-legacy" />
+		<Exec Command="&quot;$(PythonCommand)&quot; &quot;$(MSBuildProjectDirectory)/../scripts/package.py&quot; verify" />
+		<!-- Fail before compiling. The guard repeats the running-game check inside its deploy lock. -->
+		<Exec Condition="'$(RIMWORLD_MOD_DIR)' != ''" Command="&quot;$(PythonCommand)&quot; &quot;$(MSBuildProjectDirectory)/../scripts/rimworld_deploy_guard.py&quot; check-stopped" />
 		<Exec Condition="'$(RIMWORLD_MOD_DIR)' != ''" Command="&quot;$(PythonCommand)&quot; &quot;$(MSBuildProjectDirectory)/../scripts/package.py&quot; check-deploy &quot;$(RIMWORLD_MOD_DIR)&quot;" />
 	</Target>
 
@@ -96,14 +98,18 @@
 		<XmlPoke XmlInputPath="$(MSBuildProjectDirectory)/../About/About.xml" Query="//ModMetaData/modVersion" Value="$(ModVersion)" />
 		<XmlPoke XmlInputPath="$(MSBuildProjectDirectory)/../About/Manifest.xml" Query="//Manifest/version" Value="$(ModVersion)" />
 		<Copy SourceFiles="$(PkgBrrainz_RimWorld_CrossPromotion)\lib\net472\CrossPromotion.dll" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="true" />
-		<Exec Command="&quot;$(PythonCommand)&quot; &quot;$(MSBuildProjectDirectory)/../scripts/package.py&quot; verify-legacy" />
 	</Target>
 
 	<Target Name="PackageMod" DependsOnTargets="Build">
 		<Exec Command="&quot;$(PythonCommand)&quot; &quot;$(MSBuildProjectDirectory)/../scripts/package.py&quot; package" />
 	</Target>
 
-	<Target Name="CopyToRimworld" AfterTargets="PostBuildAction" Condition="'$(RIMWORLD_MOD_DIR)' != ''">
+	<Target Name="CopyToRimworld" AfterTargets="PostBuildAction" Condition="'$(RIMWORLD_MOD_DIR)' != '' And '$(RimworldDeployGuardInner)' != 'true'">
+		<Exec Command="&quot;$(PythonCommand)&quot; &quot;$(MSBuildProjectDirectory)/../scripts/rimworld_deploy_guard.py&quot; deploy &quot;$(RIMWORLD_MOD_DIR)&quot; &quot;$(MSBuildProjectFullPath)&quot; &quot;$(Configuration)&quot; &quot;$(Platform)&quot; &quot;$(ModFileName)&quot; &quot;$(ModFileName)&quot; false" />
+	</Target>
+
+	<!-- rimworld_deploy_guard.py runs this target while it holds the deploy lock. -->
+	<Target Name="_CopyToRimworldUnlocked" Condition="'$(RIMWORLD_MOD_DIR)' != '' And '$(RimworldDeployGuardInner)' == 'true'">
 		<Exec Command="&quot;$(PythonCommand)&quot; &quot;$(MSBuildProjectDirectory)/../scripts/package.py&quot; deploy &quot;$(RIMWORLD_MOD_DIR)&quot;" />
 	</Target>
 
